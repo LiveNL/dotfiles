@@ -15,7 +15,7 @@ import os
 import sys
 #? nuphy:"yellow key"  toggle iPad Sidecar, side light blue while connecting, magenta while disconnecting (Karabiner)
 import time
-#? nuphy:"orange key"  sleep the Mac (Karabiner)
+#? nuphy:"orange key"  lock the Mac, same as the laptop lock key (Karabiner)
 from nuphykit import lighting
 from nuphykit.device import Device
 
