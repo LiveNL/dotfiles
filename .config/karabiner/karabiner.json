@@ -231,7 +231,7 @@
                         ]
                     },
                     {
-                        "description": "NuPhy Air100 V3, cable and Bluetooth (the keyboard itself sends F18-F23) — yellow (f18) toggles iPad Sidecar, orange (f19) locks the Mac like the laptop lock key, end (f20) toggles the MacBook battery colour on the side light; knob press (f21) cycles the knob turns (f22/f23) through volume, zoom and brightness",
+                        "description": "NuPhy Air100 V3, cable and Bluetooth (the keyboard itself sends F18-F23) — yellow (f18) toggles iPad Sidecar, orange (f19) locks the Mac like the laptop lock key, f6 (sends do_not_disturb) opens the emoji picker, end (f20) toggles the MacBook battery colour on the side light; knob press (f21) cycles the knob turns (f22/f23) through volume, zoom and brightness",
                         "manipulators": [
                             {
                                 "from": { "key_code": "f18" },
@@ -241,6 +241,11 @@
                             {
                                 "from": { "key_code": "f19" },
                                 "to": [{ "consumer_key_code": "al_terminal_lock_or_screensaver" }],
+                                "type": "basic"
+                            },
+                            {
+                                "from": { "generic_desktop": "do_not_disturb" },
+                                "to": [{ "key_code": "spacebar", "modifiers": ["left_control", "left_command"] }],
                                 "type": "basic"
                             },
                             {

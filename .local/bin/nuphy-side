@@ -16,6 +16,7 @@ import sys
 #? nuphy:"yellow key"  toggle iPad Sidecar, side light blue while connecting, magenta while disconnecting (Karabiner)
 import time
 #? nuphy:"orange key"  lock the Mac, same as the laptop lock key (Karabiner)
+#? nuphy:"f6"  open the emoji picker, same as ctrl-cmd-space (Karabiner)
 from nuphykit import lighting
 from nuphykit.device import Device
 
