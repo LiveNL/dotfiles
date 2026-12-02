@@ -105,6 +105,8 @@ NAMING = """Write a description for a new filename:
 - use only words and facts that appear in the content; never guess a name,
   brand, place or topic that is not there
 - never only a generic word like "screenshot", "document", "image" or "file"
+- for a photo, use only what its image labels and text say; never name
+  people, places or events that are not there
 - no date and no file extension"""
 
 CHOOSING = """
@@ -347,7 +349,7 @@ def learned(fingerprint, examples, choices):
     return (folder, votes) if votes >= AGREE else None
 
 
-def ask(engine, path, text, choices, folders, context, tmp):
+def ask(engine, path, text, choices, folders, context, tmp, labels=()):
     """One model call: a name, plus a folder when there is a choice."""
     props = {"description": {"type": "string", "description": "3 to 7 words for the new filename"}}
     instructions = context + NAMING
@@ -362,6 +364,9 @@ def ask(engine, path, text, choices, folders, context, tmp):
               "properties": props, "required": list(props), "x-order": list(props)}
     prompt = f"File name: {path.name}\n"
     prompt += f"Text in the file: {text[:MAX_TEXT]}" if text else "Text in the file: none readable."
+
+    if labels:  # a photo: what macOS sees in it, so the name does not have to be guessed
+        prompt += f"\nImage labels: {', '.join(labels)}"
 
     if engine == "ollama":
         answer, odds = ask_ollama(instructions, prompt, schema, choices if len(choices) > 1 else [])
@@ -493,7 +498,8 @@ def make_plan(config, binary, files, engine, progress=True):
                     how = f"model, work clue \"{clue.group(0).lower()}\"" if clue and work_folders else "model"
 
                 try:
-                    a = ask(engine, path, text, choices, folders, config["context"], tmp)
+                    a = ask(engine, path, text, choices, folders, config["context"], tmp,
+                            found.get("labels", []) if image and not shot else ())
                     folder, reason, odds = a["folder"], a.get("reason", ""), a["odds"]
                     sure = f" {odds[folder]:.0%}" if folder in odds else ""
 
