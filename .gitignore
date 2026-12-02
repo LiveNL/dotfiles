@@ -22,6 +22,8 @@ username.json
 .config/gtk-2.0/
 .config/karabiner/automatic_backups/
 .config/op/
+# sortdl: the personal folders.toml lives in dotfiles-private (see folders.example.toml)
+.config/sortdl/folders.toml
 .config/uv/
 .config/zed/prompts/
 

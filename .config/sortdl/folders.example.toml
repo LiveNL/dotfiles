@@ -1,0 +1,80 @@
+# Example: copy to folders.toml next to this file and make it yours. The real
+# folders.toml is personal (who you are, your colleagues' names) and stays out
+# of this repo.
+
+# Who the files belong to: the local model reads this before every choice.
+[context]
+about = """Sam works at Acme, a company that makes accounting software, and lives in \
+the Netherlands. Work means: Acme, its customers, colleagues, software and meetings. Personal \
+means: home, family, shopping, energy, insurance, bank, tax, hobbies."""
+
+# Folders sortdl may sort into. The model picks exactly one per file, so a
+# folder that is not listed here never gets created. The description is what
+# the model reads to decide; write it as "what belongs here".
+
+[[folder]]
+name = "Work/Documents"
+about = "Work: specs, API docs, proposals, reports, contracts with customers or vendors, meeting transcripts"
+
+[[folder]]
+name = "Work/Screenshots"
+about = "Screenshots of work tools and apps: code, terminals, Linear, Slack, GitHub, dashboards, product UI, design mockups"
+
+[[folder]]
+name = "Admin"
+about = "Personal paperwork: invoices, receipts, bank, tax, insurance, subscriptions and their terms, government letters"
+
+[[folder]]
+name = "House"
+about = "The house: renovation, permits, municipality, contractors, mortgage, energy, floor plans"
+
+[[folder]]
+name = "Photos"
+about = "Personal photos taken with a phone or camera: people, places, objects, events (not screenshots)"
+
+[[folder]]
+name = "Screenshots"
+about = "Personal screenshots that are not work: websites, chats, shopping, maps, settings, social media"
+
+[[folder]]
+name = "Presentations"
+about = "Slide decks: Keynote, PowerPoint, PDF exports of slides"
+
+[[folder]]
+name = "Data"
+about = "Data exports and machine files: CSV, JSON, spreadsheets with rows of records, logs, calendar invites (.ics)"
+
+[[folder]]
+name = "Media"
+about = "Videos, screen recordings, audio, music"
+
+[[folder]]
+name = "Installers"
+about = "App installers and downloaded software: .dmg, .pkg, app zips, firmware, drivers"
+
+[[folder]]
+name = "Archives"
+about = "Zip and other archives that hold documents or projects rather than software"
+
+[[folder]]
+name = "Unsure"
+about = "Use this when the content gives no real clue where the file belongs"
+
+# markers: the file is work, no model choice (case does not matter, also
+# inside a longer word).
+# clues: whole words that let the model's work pick stand. The model always
+# sees the work folders; when it picks one for a file without a marker or clue,
+# the file goes to Unsure for you to place. A photo (not a screenshot) never
+# goes to work.
+[work]
+markers = ["acme"]
+clues = [
+  "customer", "customers", "standup", "retro", "sprint",
+  "github", "pull request", "slack", "api", "webhook", "spec", "specification",
+]
+
+# Where apply moves files to; one subfolder per folder above. Every file in
+# there is also an example the learned step compares new files with, so moving
+# a wrongly sorted file to the right folder teaches it.
+[sorted]
+root = "~/Sorted"

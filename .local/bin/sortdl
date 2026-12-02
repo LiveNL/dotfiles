@@ -1,0 +1,767 @@
+#!/usr/bin/env python3
+#?tool files  sortdl: sort Downloads and screenshots into folders with new names, learning from what is already sorted (plan, apply, undo)
+"""Propose a folder and a new name for each file, then move them on request.
+
+    sortdl plan                                  newest 30 of ~/Downloads + 20 of ~/Desktop
+    sortdl plan --from ~/Downloads:50            newest 50 files of one folder
+    sortdl apply [plan.json]                     move and rename as planned (default: newest plan)
+    sortdl undo [applied.jsonl]                  move those files back
+    sortdl undo --since 2026-12-02               move back everything moved since then
+    sortdl auto                                  plan and apply in small batches while the Mac
+                                                 is idle and on power (the launch agent runs this)
+
+plan moves nothing: the plan is printed and saved to ~/.cache/sortdl/plan-<time>.json
+after every file. apply moves into the sorted root ([sorted] root in folders.toml,
+default ~/Sorted) and logs each move to ~/.local/share/sortdl for undo.
+
+How a file gets its folder, cheapest step first:
+  1. a rule by file type (installers, calendar invites, videos ...)
+  2. macOS's own models read it (Neural Engine, ~0.1 s per file): the text in
+     images, whether it is a screenshot, the camera that made it, and a
+     fingerprint of image and text. An image with text and no camera is a
+     screenshot or mockup, never a photo.
+  3. a work marker from folders.toml in text or name: work, decided
+  4. learned: when every candidate folder holds 10+ sorted files and 4 of the
+     5 most similar ones share a folder, that folder. The sorted root is the
+     training set: moving a file to another folder there corrects it.
+  5. otherwise a local model (qwen3-vl:8b-instruct via Ollama, text only, a
+     few seconds on the GPU) picks from all folders. When it picks a work
+     folder for a file without a work clue from folders.toml, the file goes
+     to Unsure for you to place: that is where it guessed wrong in tests.
+  The local model always writes the new name, and says how sure it was.
+
+Everything runs at low priority and nothing leaves this Mac. Who you are and
+what counts as work lives in folders.toml ([context] and [work]); see
+folders.example.toml.
+"""
+
+import argparse
+import fcntl
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import urllib.request
+import zipfile
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+
+CONFIG = Path.home() / ".config/sortdl"
+CACHE = Path.home() / ".cache/sortdl"
+DATA = Path.home() / ".local/share/sortdl"  # undo logs of real moves
+
+# The learned step: a new file goes where the files most like it already are,
+# but only when every candidate folder holds enough examples and most
+# neighbours agree; otherwise the local model decides.
+MIN_EXAMPLES = 10
+NEIGHBOURS = 5
+AGREE = 4
+IMAGE_WEIGHT = 0.3  # text told folders apart better than looks in the first test
+MAX_TEXT = 1500
+UNSURE = "Unsure"
+WORK_DOCS, WORK_SHOTS = "Work/Documents", "Work/Screenshots"
+SHOTS = "Screenshots"
+# Folders the model picks from: (personal, work). It always sees both; a work
+# pick without a work clue (see [work] in folders.toml) becomes Unsure. A photo
+# (an image that is not a screenshot) never goes to work without a marker.
+SHOT_CHOICES = ([SHOTS], [WORK_SHOTS])
+IMAGE_CHOICES = (["Photos", "House", "Admin"], [])
+DOC_CHOICES = (["Admin", "House", UNSURE], [WORK_DOCS])
+ZIP_CHOICES = (["Admin", "House", "Archives"], [WORK_DOCS])
+OLLAMA = "http://127.0.0.1:11434/api/chat"
+OLLAMA_MODEL = "qwen3-vl:8b-instruct"  # instruct: answers without a hidden thinking step
+# Mac screenshots, and iPhone screenshots (IMG_1234.PNG; iPhone photos are HEIC or JPG)
+SCREENSHOT_NAME = re.compile(r"^(screenshot|screen shot|schermafbeelding|IMG_\d+\.png$)", re.I)
+# auto: which files wait for sorting, and when the Mac is free enough to sort them
+AUTO_SOURCES = [Path.home() / "Downloads", Path.home() / "Desktop"]
+PARTIAL = {".crdownload", ".part", ".partial", ".download", ".tmp", ".icloud"}
+MIN_SHOT_WORDS = 5  # an image without camera data counts as a screenshot from this many words of text
+
+IMAGE = {".png", ".jpg", ".jpeg", ".heic", ".webp", ".gif", ".tif", ".tiff", ".bmp"}
+TEXTUTIL = {".docx", ".doc", ".rtf", ".odt", ".html", ".htm", ".webarchive"}
+PLAIN = {".txt", ".md", ".eml", ".vcf"}
+OFFICE_XML = {".xlsx": "xl/sharedStrings.xml"}
+
+RULES = {
+    "Installers": {".dmg", ".pkg", ".mpkg", ".iso", ".app", ".exe", ".msi", ".bin"},
+    "Data": {".csv", ".tsv", ".json", ".ics", ".xml", ".yaml", ".yml", ".log", ".sql", ".har"},
+    "Media": {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".mp3", ".m4a", ".wav", ".aac", ".flac"},
+    "Presentations": {".key", ".pptx", ".ppt"},
+}
+
+NAMING = """Write a description for a new filename:
+- 3 to 7 words, lowercase except names, brands and acronyms
+- in the language of the file's content (Dutch or English)
+- say what the file is about, e.g. "greenchoice energiecontract 1 jaar vast"
+- use only words and facts that appear in the content; never guess a name,
+  brand, place or topic that is not there
+- never only a generic word like "screenshot", "document", "image" or "file"
+- no date and no file extension"""
+
+CHOOSING = """
+Also choose exactly one folder from this list:
+
+{folders}
+
+Give a reason of at most 12 words."""
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description="Propose a folder and name per file, then move on request.")
+    p.add_argument("--folders", type=Path, default=CONFIG / "folders.toml")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    plan = sub.add_parser("plan", help="read files, print and save a plan, move nothing")
+    plan.add_argument("--from", dest="sources", action="append", metavar="DIR:N",
+                      help="folder and how many of its newest files (repeatable)")
+    plan.add_argument("--engine", choices=["ollama", "fm"], default="ollama",
+                      help="ollama: qwen3-vl on the GPU, text only (better); fm: Apple's model (lighter)")
+
+    apply = sub.add_parser("apply", help="move and rename the files of a plan into the sorted folders")
+    apply.add_argument("plan", nargs="?", type=Path, help="plan file (default: the newest)")
+
+    undo = sub.add_parser("undo", help="move the files of an apply back")
+    undo.add_argument("log", nargs="?", type=Path, help="undo log (default: the newest)")
+    undo.add_argument("--since", metavar="WHEN", help="undo every apply since then, e.g. 2026-12-02 or '2026-12-02 22:00'")
+
+    auto = sub.add_parser("auto", help="plan and apply in batches while the Mac is idle and on power")
+    auto.add_argument("--from", dest="sources", action="append", metavar="DIR",
+                      help="folder to sort (repeatable; default ~/Downloads and ~/Desktop)")
+    auto.add_argument("--batch", type=int, default=20, help="files per batch (default 20)")
+    auto.add_argument("--idle", type=float, default=10, help="minutes without input before it starts (default 10)")
+    auto.add_argument("--min-age", type=float, default=30, help="minutes a file must be untouched (default 30)")
+    auto.add_argument("--minutes", type=float, default=0, help="stop after this long (default: no limit)")
+
+    return p.parse_args()
+
+
+def load_config(path):
+    config = tomllib.loads(path.read_text())
+    config["root"] = Path(config.get("sorted", {}).get("root", "~/Sorted")).expanduser()
+    about = config.get("context", {}).get("about", "").strip()
+    config["context"] = f"You sort files on someone's Mac. {about}\n\n" if about else "You sort files on someone's Mac.\n\n"
+    return config
+
+
+def pick_files(sources):
+    picked = []
+
+    for source in sources:
+        folder, _, count = source.rpartition(":")
+        files = [p for p in Path(folder).expanduser().iterdir() if p.is_file() and not p.name.startswith(".")]
+        files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        picked += files[: int(count)]
+
+    return picked
+
+
+def file_date(path):
+    m = re.search(r"(20\d{2})-(\d{2})-(\d{2})", path.name)
+
+    if m:
+        return "-".join(m.groups())
+
+    st = path.stat()
+    return datetime.fromtimestamp(getattr(st, "st_birthtime", st.st_mtime)).strftime("%Y-%m-%d")
+
+
+def run(cmd, timeout=60):
+    env = {**os.environ, "NO_COLOR": "1"}
+    return subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout, env=env)
+
+
+def rule_folder(path):
+    ext = path.suffix.lower()
+
+    for folder, exts in RULES.items():
+        if ext in exts:
+            return folder
+
+    if ext == ".zip":
+        try:
+            names = zipfile.ZipFile(path).namelist()
+        except (OSError, zipfile.BadZipFile):
+            return None
+
+        if any(".app/" in n or n.endswith((".dmg", ".pkg")) for n in names):
+            return "Installers"
+
+    return None
+
+
+def read_text(path):
+    ext = path.suffix.lower()
+
+    try:
+        if ext == ".pdf":
+            return run(["pdftotext", "-l", "2", str(path), "-"]).stdout
+
+        if ext in TEXTUTIL:
+            return run(["textutil", "-convert", "txt", "-stdout", str(path)]).stdout
+
+        if ext in PLAIN:
+            return path.read_text(errors="replace")[:MAX_TEXT]
+
+        if ext in OFFICE_XML:
+            with zipfile.ZipFile(path) as z:
+                xml = z.read(OFFICE_XML[ext]).decode(errors="replace")
+                return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", xml))
+
+        if ext == ".zip":
+            return "Archive with: " + ", ".join(zipfile.ZipFile(path).namelist()[:30])
+
+    except (OSError, KeyError, zipfile.BadZipFile, subprocess.TimeoutExpired):
+        pass
+
+    return ""
+
+
+def see_binary(config_dir):
+    """Compile the Vision helper once, again when its source changes."""
+    source = config_dir / "see.swift"
+    binary = CACHE / "see"
+
+    if not binary.exists() or binary.stat().st_mtime < source.stat().st_mtime:
+        subprocess.run(["swiftc", "-O", "-o", str(binary), str(source)], check=True, capture_output=True)
+
+    return binary
+
+
+def see(binary, items):
+    """Text, labels and fingerprints for every file, in one call so the models load once.
+
+    Runs at utility priority: macOS keeps it on the efficiency cores and out of
+    the way of what you are doing."""
+    if not items:
+        return {}
+
+    stdin = "".join(json.dumps(i) + "\n" for i in items)
+    out = subprocess.run(["taskpolicy", "-c", "utility", str(binary)], input=stdin, capture_output=True,
+                         text=True, timeout=1800).stdout
+    # split on newlines only: splitlines() also breaks on characters like U+2028 inside the text
+    return {r["path"]: r for r in map(json.loads, filter(None, out.split("\n")))}
+
+
+def item(path):
+    image = path.suffix.lower() in IMAGE
+    return {"path": str(path), "image": image, "text": "" if image else read_text(path)}
+
+
+def unit(vector):
+    v = np.asarray(vector, dtype=np.float32)
+    norm = np.linalg.norm(v)
+    return v / norm if norm else None
+
+
+def file_id(path):
+    """Inode and size-mtime. A move on the same disk keeps all three, so a file
+    sortdl moved keeps the fingerprint it got while it was planned."""
+    st = path.stat()
+    return str(st.st_ino), f"{st.st_size}-{int(st.st_mtime)}"
+
+
+def load_cache():
+    try:
+        return json.loads((CACHE / "fingerprints.json").read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_cache(cache):
+    CACHE.mkdir(parents=True, exist_ok=True)
+    tmp = CACHE / "fingerprints.json.tmp"
+    tmp.write_text(json.dumps(cache))
+    tmp.replace(CACHE / "fingerprints.json")
+
+
+def remember(cache, path, found):
+    try:
+        ino, key = file_id(path)
+    except OSError:
+        return
+
+    cache[ino] = {"key": key, "img": [round(x, 4) for x in found.get("img", [])],
+                  "txt": [round(x, 4) for x in found.get("txt", [])]}
+
+
+def load_examples(binary, config, cache):
+    """Every file already in a sorted folder is an example of that folder.
+
+    Moving a file to another folder corrects the example. Fingerprints are
+    cached per file and only made again when the file changes; files that are
+    no longer in a sorted folder drop out of the cache."""
+    found = []
+
+    for f in config["folder"]:
+        folder = config["root"] / f["name"]
+
+        if folder.is_dir():
+            found += [(f["name"], p, *file_id(p)) for p in folder.iterdir() if p.is_file() and not p.name.startswith(".")]
+
+    missing = [p for _, p, ino, key in found if cache.get(ino, {}).get("key") != key]
+
+    for path, r in see(binary, [item(p) for p in missing]).items():
+        remember(cache, Path(path), r)
+
+    keep = {ino for _, _, ino, _ in found}
+
+    for ino in [k for k in cache if k not in keep]:
+        del cache[ino]
+
+    return [{"folder": name, "img": unit(cache[ino]["img"]), "txt": unit(cache[ino]["txt"])}
+            for name, _, ino, _ in found if ino in cache]
+
+
+def similarity(a, b):
+    parts = []
+
+    if a["img"] is not None and b["img"] is not None:
+        parts.append((IMAGE_WEIGHT, float(a["img"] @ b["img"])))
+
+    if a["txt"] is not None and b["txt"] is not None:
+        parts.append((1 - IMAGE_WEIGHT if parts else 1.0, float(a["txt"] @ b["txt"])))
+
+    weight = sum(w for w, _ in parts)
+    return sum(w * x for w, x in parts) / weight if weight else 0.0
+
+
+def learned(fingerprint, examples, choices):
+    """The folder most similar sorted files share, or None when unsure."""
+    counts = Counter(e["folder"] for e in examples if e["folder"] in choices)
+
+    if any(counts[c] < MIN_EXAMPLES for c in choices if c != UNSURE):
+        return None
+
+    pool = [e for e in examples if e["folder"] in choices]
+    top = sorted(pool, key=lambda e: -similarity(fingerprint, e))[:NEIGHBOURS]
+    folder, votes = Counter(e["folder"] for e in top).most_common(1)[0]
+    return (folder, votes) if votes >= AGREE else None
+
+
+def ask(engine, path, text, choices, folders, context, tmp):
+    """One model call: a name, plus a folder when there is a choice."""
+    props = {"description": {"type": "string", "description": "3 to 7 words for the new filename"}}
+    instructions = context + NAMING
+
+    if len(choices) > 1:
+        props["folder"] = {"type": "string", "enum": choices}
+        props["reason"] = {"type": "string"}
+        about = {f["name"]: f["about"] for f in folders}
+        instructions += CHOOSING.format(folders="\n".join(f"- {c}: {about[c]}" for c in choices))
+
+    schema = {"title": "Placement", "type": "object", "additionalProperties": False,
+              "properties": props, "required": list(props), "x-order": list(props)}
+    prompt = f"File name: {path.name}\n"
+    prompt += f"Text in the file: {text[:MAX_TEXT]}" if text else "Text in the file: none readable."
+
+    if engine == "ollama":
+        answer, odds = ask_ollama(instructions, prompt, schema, choices if len(choices) > 1 else [])
+    else:
+        answer, odds = ask_fm(path, instructions, prompt, schema, tmp), {}
+
+    answer["odds"] = odds
+
+    answer.setdefault("folder", choices[0])
+
+    if answer["folder"] not in choices or not answer.get("description"):
+        raise ValueError(f"unusable answer {answer}")
+
+    return answer
+
+
+def ask_ollama(instructions, prompt, schema, choices):
+    """Text only: the image's text comes from Vision, so no image goes to the GPU.
+
+    Also returns how likely each folder was (empty when there was no choice)."""
+    body = {"model": OLLAMA_MODEL, "stream": False, "think": False, "keep_alive": "30s",
+            "options": {"temperature": 0, "num_ctx": 4096}, "logprobs": bool(choices), "top_logprobs": 20,
+            "format": {k: v for k, v in schema.items() if k != "x-order"},
+            "messages": [{"role": "system", "content": instructions}, {"role": "user", "content": prompt}]}
+    req = urllib.request.Request(OLLAMA, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+
+    with urllib.request.urlopen(req, timeout=300) as r:
+        reply = json.loads(r.read())
+
+    return json.loads(reply["message"]["content"]), folder_odds(reply.get("logprobs") or [], choices)
+
+
+def folder_odds(tokens, choices):
+    """How likely each folder was, from the first token of the folder answer.
+
+    The model's alternatives for that token are scored before the schema limits
+    them to the folder list, so only tokens that start exactly one folder count,
+    scaled to add up to 1."""
+    so_far = ""
+
+    for t in tokens:
+        if so_far.replace(" ", "").endswith('"folder":"'):
+            odds = {}
+
+            for alt in t.get("top_logprobs", []):
+                hits = [c for c in choices if alt["token"] and c.startswith(alt["token"])]
+
+                if len(hits) == 1:
+                    odds[hits[0]] = odds.get(hits[0], 0) + math.exp(alt["logprob"])
+
+            total = sum(odds.values())
+            return {c: v / total for c, v in odds.items()} if total else {}
+
+        so_far += t["token"]
+
+    return {}
+
+
+def ask_fm(path, instructions, prompt, schema_dict, tmp):
+    schema = Path(tmp) / "schema.json"
+    schema.write_text(json.dumps(schema_dict))
+    cmd = ["fm", "respond", "--no-stream", "--greedy", "--guardrails", "permissive-content-transformations", "--schema", str(schema), "--instructions", instructions]
+
+    if path.suffix.lower() in IMAGE:
+        cmd += ["--image", str(path)]
+
+    result = run(cmd + [prompt], timeout=120)
+
+    if not result.stdout.strip():
+        raise ValueError(result.stderr.strip()[:200])
+
+    return json.loads(result.stdout)
+
+
+def new_name(path, description):
+    clean = re.sub(r"[/:\\\n\t]+", " ", description).strip(" .")
+    clean = " ".join(clean.split()[:8])  # the model sometimes dumps the whole OCR text
+    return f"{file_date(path)} {clean}{path.suffix.lower()}"
+
+
+def make_plan(config, binary, files, engine, progress=True):
+    """A folder and a new name for each file, saved after every file.
+
+    Returns the plan file, its rows and how many sorted files it learned from."""
+    folders = config["folder"]
+    markers = [m.lower() for m in config.get("work", {}).get("markers", [])]
+    clues = config.get("work", {}).get("clues", [])
+    clue_re = re.compile(r"(?<!\w)(" + "|".join(map(re.escape, clues)) + r")(?!\w)", re.I) if clues else None
+
+    CACHE.mkdir(parents=True, exist_ok=True)
+    out = CACHE / f"plan-{datetime.now():%Y%m%d-%H%M%S}.json"
+    rows = []
+    cache = load_cache()
+    examples = load_examples(binary, config, cache)
+    seen = see(binary, [item(p) for p in files if not rule_folder(p)])
+
+    for path in files:  # so the next run finds these fingerprints once the files are sorted
+        if str(path) in seen:
+            remember(cache, path, seen[str(path)])
+
+    save_cache(cache)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        for i, path in enumerate(files, 1):
+            t = time.time()
+            folder = rule_folder(path)
+
+            if folder:
+                row = {"folder": folder, "name": path.name, "how": "file type", "reason": ""}
+            else:
+                image = path.suffix.lower() in IMAGE
+                found = seen.get(str(path), {})
+                text = re.sub(r"\s+", " ", found.get("text", "")).strip()
+                work = any(m in f"{path.name} {text}".lower() for m in markers)
+                clue = clue_re.search(f"{path.name} {text}") if clue_re else None
+                shot = image and (bool(SCREENSHOT_NAME.match(path.name)) or "screenshot" in found.get("labels", [])
+                                  or (not found.get("camera") and len(text.split()) >= MIN_SHOT_WORDS))
+                personal, work_folders = (SHOT_CHOICES if shot else ZIP_CHOICES if path.suffix.lower() == ".zip"
+                                          else IMAGE_CHOICES if image else DOC_CHOICES)
+                fingerprint = {"img": unit(found.get("img", [])), "txt": unit(found.get("txt", []))}
+                guess = None if work else learned(fingerprint, examples, personal + work_folders)
+
+                if work:
+                    choices, how = [WORK_SHOTS if shot else WORK_DOCS], "work marker"
+                elif guess:
+                    choices, how = [guess[0]], f"learned, {guess[1]} of {NEIGHBOURS} similar files"
+                else:
+                    choices = personal + work_folders
+                    how = f"model, work clue \"{clue.group(0).lower()}\"" if clue and work_folders else "model"
+
+                try:
+                    a = ask(engine, path, text, choices, folders, config["context"], tmp)
+                    folder, reason, odds = a["folder"], a.get("reason", ""), a["odds"]
+                    sure = f" {odds[folder]:.0%}" if folder in odds else ""
+
+                    if how == "model" and folder in work_folders:
+                        alt = max(personal, key=lambda c: odds.get(c, 0))
+                        reason = f"{folder}{sure} but no work word, else {alt}; {reason}"
+                        folder, how = UNSURE, "model, unsure"
+                    elif sure:
+                        how += f",{sure} sure"
+
+                    row = {"folder": folder, "name": new_name(path, a["description"]), "how": how, "reason": reason}
+                except (ValueError, OSError, json.JSONDecodeError, subprocess.TimeoutExpired) as e:
+                    row = {"folder": UNSURE, "name": path.name, "how": "error", "reason": str(e)[:200]}
+
+            taken = {(r["folder"], r["name"]) for r in rows}
+            stem, ext, n = Path(row["name"]).stem, Path(row["name"]).suffix, 2
+
+            while (row["folder"], row["name"]) in taken:  # two files may get the same description
+                row["name"], n = f"{stem} {n}{ext}", n + 1
+
+            rows.append({"source": str(path), **row, "seconds": round(time.time() - t, 1)})
+            out.write_text(json.dumps({"rows": rows}, indent=2, ensure_ascii=False))
+
+            if progress:
+                print(f"[{i}/{len(files)}] {time.time() - t:4.1f}s  {path.name}", file=sys.stderr)
+
+    return out, rows, len(examples)
+
+
+def plan(args):
+    config = load_config(args.folders)
+    files = pick_files(args.sources or ["~/Downloads:30", "~/Desktop:20"])
+    started = time.time()
+    out, rows, learned_from = make_plan(config, see_binary(args.folders.parent), files, args.engine)
+
+    print("dry run — nothing moved or renamed\n")
+    print(f"Plan ({len(rows)} files, {time.time() - started:.0f} s, {learned_from} sorted files to learn from)\n")
+
+    for f in config["folder"]:
+        group = [r for r in rows if r["folder"] == f["name"]]
+
+        if not group:
+            continue
+
+        print(f"{f['name']} ({len(group)})")
+
+        for r in group:
+            print(f"  {Path(r['source']).name}")
+            why = f"{r['how']}: {r['reason']}" if r["reason"] else r["how"]
+            print(f"    → {r['name']}   ({why})")
+
+        print()
+
+    print(f"saved {out}")
+    print(f"move them: sortdl apply {out}")
+
+
+def newest(folder, pattern):
+    found = sorted(folder.glob(pattern))
+
+    if not found:
+        sys.exit(f"nothing found: {folder / pattern}")
+
+    return found[-1]
+
+
+def free_name(target):
+    stem, ext, n = target.stem, target.suffix, 2
+
+    while target.exists():
+        target, n = target.with_name(f"{stem} {n}{ext}"), n + 1
+
+    return target
+
+
+def move(rows, root):
+    """Move and rename each planned file; log every move so undo can reverse it.
+
+    A file the model could not handle stays where it is."""
+    DATA.mkdir(parents=True, exist_ok=True)
+    log = DATA / f"applied-{datetime.now():%Y%m%d-%H%M%S}.jsonl"
+    moved, skipped = {}, []
+
+    with log.open("w") as out:
+        for r in rows:
+            source = Path(r["source"])
+
+            if r["how"] == "error":
+                skipped.append(f"{source.name}: not sorted, {r['reason'][:80]}")
+                continue
+
+            if not source.exists():
+                skipped.append(f"{source.name}: no longer there")
+                continue
+
+            target = free_name(root / r["folder"] / r["name"])
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(source, target)
+            out.write(json.dumps({"from": str(source), "to": str(target)}) + "\n")
+            out.flush()
+            moved.setdefault(r["folder"], []).append(target.name)
+
+    return moved, skipped, log
+
+
+def apply(args):
+    config = load_config(args.folders)
+    plan_file = args.plan or newest(CACHE, "plan-*.json")
+    moved, skipped, log = move(json.loads(plan_file.read_text())["rows"], config["root"])
+
+    print(f"moved {sum(map(len, moved.values()))} files into {config['root']}, skipped {len(skipped)}\n")
+
+    for folder, names in moved.items():
+        print(f"{folder} ({len(names)})")
+
+        for name in names:
+            print(f"  {name}")
+
+        print()
+
+    if skipped:
+        print(f"Skipped ({len(skipped)})")
+
+        for line in skipped:
+            print(f"  {line}")
+
+        print()
+
+    print(f"undo: sortdl undo {log}")
+
+
+def log_time(log):
+    return datetime.strptime(log.stem.removeprefix("applied-"), "%Y%m%d-%H%M%S")
+
+
+def undo(args):
+    if args.since:
+        since = datetime.fromisoformat(args.since)
+        logs = [log for log in sorted(DATA.glob("applied-*.jsonl")) if log_time(log) >= since]
+    else:
+        logs = [args.log or newest(DATA, "applied-*.jsonl")]
+
+    back, skipped = [], []
+
+    for log in reversed(logs):
+        for m in reversed([json.loads(line) for line in log.read_text().splitlines()]):
+            source, target = Path(m["to"]), Path(m["from"])
+
+            if not source.exists() or target.exists():
+                skipped.append(f"{source.name}: {'gone' if not source.exists() else 'original name is taken again'}")
+                continue
+
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(source, target)
+            back.append(f"{source.name} → {target}")
+
+    print(f"moved {len(back)} files back from {len(logs)} runs, skipped {len(skipped)}\n")
+
+    for title, lines in (("Back", back), ("Skipped", skipped)):
+        if lines:
+            print(f"{title} ({len(lines)})")
+
+            for line in lines:
+                print(f"  {line}")
+
+            print()
+
+
+def on_power():
+    return "AC Power" in run(["/usr/bin/pmset", "-g", "batt"]).stdout
+
+
+def idle_seconds():
+    """Seconds since the last key press, click or touch."""
+    m = re.search(r'"HIDIdleTime" = (\d+)', run(["/usr/sbin/ioreg", "-c", "IOHIDSystem", "-d", "4"]).stdout)
+    return int(m.group(1)) / 1e9 if m else 0.0
+
+
+def ollama_up():
+    try:
+        urllib.request.urlopen(OLLAMA.replace("/api/chat", "/api/tags"), timeout=5).close()
+        return True
+    except OSError:
+        return False
+
+
+def waiting(sources, min_age, failed):
+    """Files that wait for sorting, newest first: not hidden, not still
+    downloading, untouched for min_age seconds, and not failed before."""
+    now, found = time.time(), []
+
+    for folder in sources:
+        for p in folder.iterdir():
+            try:
+                if not p.is_file() or p.name.startswith(".") or p.suffix.lower() in PARTIAL:
+                    continue
+
+                st = p.stat()
+
+                if now - st.st_mtime >= min_age and failed.get(str(p)) != f"{st.st_size}-{int(st.st_mtime)}":
+                    found.append((st.st_mtime, p))
+            except OSError:
+                continue
+
+    return [p for _, p in sorted(found, reverse=True)]
+
+
+def auto(args):
+    """Sort what waits in batches, only while the Mac is on power and nobody
+    uses it. Stops between batches as soon as either changes."""
+    config = load_config(args.folders)
+    CACHE.mkdir(parents=True, exist_ok=True)
+    lock = (CACHE / "auto.lock").open("w")
+
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return
+
+    failed_file = CACHE / "failed.json"
+    failed = json.loads(failed_file.read_text()) if failed_file.exists() else {}
+    sources = [Path(d).expanduser() for d in args.sources] if args.sources else AUTO_SOURCES
+    binary = see_binary(args.folders.parent)
+    started, total = time.time(), 0
+
+    while True:
+        if not on_power():
+            stop = "on battery"
+        elif idle_seconds() < args.idle * 60:
+            stop = "in use"
+        elif not ollama_up():
+            stop = "Ollama is not running"
+        elif args.minutes and time.time() - started > args.minutes * 60:
+            stop = "time is up"
+        else:
+            files = waiting(sources, args.min_age * 60, failed)[: args.batch]
+            stop = None if files else "nothing waits"
+
+        if stop:
+            break
+
+        t = time.time()
+        _, rows, _ = make_plan(config, binary, files, "ollama", progress=False)
+        moved, skipped, log = move(rows, config["root"])
+
+        if ollama_up():  # when Ollama went away the files are fine and get another turn
+            for r in rows:
+                if r["how"] == "error" and Path(r["source"]).exists():
+                    failed[r["source"]] = file_id(Path(r["source"]))[1]
+
+        failed_file.write_text(json.dumps(failed))
+        count = sum(map(len, moved.values()))
+        total += count
+        unsure = len(moved.get(UNSURE, []))
+        print(f"{datetime.now():%Y-%m-%d %H:%M}  moved {count}, {unsure} to Unsure, skipped {len(skipped)}"
+              f"  ({time.time() - t:.0f} s, undo: sortdl undo {log})", flush=True)
+        time.sleep(min(30, (time.time() - t) / 4))  # a pause per batch keeps the Mac cool
+
+    if total or stop not in ("in use", "on battery", "nothing waits"):
+        print(f"{datetime.now():%Y-%m-%d %H:%M}  stopped: {stop}, {total} files moved this run", flush=True)
+
+
+def main():
+    args = parse_args()
+
+    os.nice(10)  # sorting can wait for whatever you are doing
+    {"plan": plan, "apply": apply, "undo": undo, "auto": auto}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

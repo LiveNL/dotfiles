@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.jordi.sortdl</string>
+
+    <!-- Every 15 minutes: sortdl auto sorts Downloads and Desktop in batches,
+         but only on power and after 10 minutes without input, and stops
+         between batches as soon as either changes. caffeinate keeps the Mac
+         awake only while it sorts. -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>-c</string>
+        <string>export PATH="/opt/homebrew/bin:$PATH"; mkdir -p "$HOME/.local/share/sortdl"; exec /usr/bin/caffeinate -i -s "$HOME/.local/bin/sortdl" auto &gt;&gt; "$HOME/.local/share/sortdl/auto.log" 2&gt;&amp;1</string>
+    </array>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>StartInterval</key>
+    <integer>900</integer>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+
+    <key>LowPriorityIO</key>
+    <true/>
+
+    <key>Nice</key>
+    <integer>10</integer>
+</dict>
+</plist>
