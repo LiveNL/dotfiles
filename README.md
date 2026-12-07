@@ -5,6 +5,8 @@ Mostly for inspiration, requires (probably...) some manual installation at the m
 
 Spotify tmux code: https://github.com/LiveNL/spotify-tmux-applescript
 
+Write-up: [Dotfiles](https://jordiwippert.nl/posts/2023-04-01-dotfiles/)
+
 ### Other useful settings:
 ##### Keyboard speed
 https://apple.stackexchange.com/questions/10467/how-to-increase-keyboard-key-repeat-rate-on-os-x
