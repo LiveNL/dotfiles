@@ -1,0 +1,3 @@
+# Rule that lets the keep-awake cup in .hammerspoon/init.lua run `pmset disablesleep` without a password.
+# install.sh fills in the user name and installs it as /etc/sudoers.d/pmset-disablesleep.
+USER ALL=(root) NOPASSWD: /usr/bin/pmset disablesleep 1, /usr/bin/pmset disablesleep 0
