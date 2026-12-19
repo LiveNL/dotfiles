@@ -90,9 +90,8 @@ Not handled here (machine-local or private):
   ~/.gitconfig            — gitignored on purpose, write it per machine
   ~/.openai_api_key       — optional, read by .zshrc if present
   ~/.anthropic_api_key    — optional, read by .zshrc if present
-  ~/.claude/CLAUDE.md     — run dotfiles-private/install.sh
-  ~/.claude/skills        — run dotfiles-private/install.sh
-  ~/.claude/hooks         — clone LiveNL/claude-tmux-hooks, then dotfiles-private/install.sh
+  ~/.claude/CLAUDE.md, skills, settings.json — run install.sh in the private agents repo
+  ~/.claude/hooks         — clone LiveNL/claude-tmux-hooks
 
 Done.
 EOF

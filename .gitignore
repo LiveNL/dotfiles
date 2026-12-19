@@ -32,5 +32,4 @@ username.json
 # directory is excluded, which silently killed every negation below.
 # CLAUDE.md is deliberately absent — it lives in dotfiles-private (this repo is public).
 .claude/*
-!.claude/settings.json
 !.claude/statusline.sh
